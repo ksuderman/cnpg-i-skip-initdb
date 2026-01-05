@@ -3,6 +3,7 @@ package lifecycle
 import (
 	"context"
 	"errors"
+	"strings"
 
 	"github.com/cloudnative-pg/cnpg-i-machinery/pkg/pluginhelper/decoder"
 	"github.com/cloudnative-pg/cnpg-i-machinery/pkg/pluginhelper/object"
@@ -12,6 +13,11 @@ import (
 	corev1 "k8s.io/api/core/v1"
 
 	"github.com/leonardoce/cnpg-i-skip-initdb/internal/utils"
+)
+
+const (
+	// SkipInitdbAnnotation is the annotation key that controls whether to skip initdb
+	SkipInitdbAnnotation = "cnpg.io/skip-initdb"
 )
 
 // Implementation is the implementation of the lifecycle handler
@@ -39,7 +45,7 @@ func (impl Implementation) GetCapabilities(
 	}, nil
 }
 
-// LifecycleHook is called when creating Kubernetes services
+// LifecycleHook is called when creating Kubernetes resources
 func (impl Implementation) LifecycleHook(
 	ctx context.Context,
 	request *lifecycle.OperatorLifecycleRequest,
@@ -65,12 +71,12 @@ func (impl Implementation) LifecycleHook(
 	return &lifecycle.OperatorLifecycleResponse{}, nil
 }
 
-// LifecycleHook is called when creating Kubernetes services
+// reconcileJob intercepts Job creation and conditionally replaces initdb jobs with a no-op
 func (impl Implementation) reconcileJob(
 	ctx context.Context,
 	request *lifecycle.OperatorLifecycleRequest,
 ) (*lifecycle.OperatorLifecycleResponse, error) {
-	logger := log.FromContext(ctx).WithName("cnpg_i_example_lifecyle")
+	logger := log.FromContext(ctx).WithName("cnpg_i_skip_initdb")
 
 	cluster, err := decoder.DecodeClusterLenient(request.GetClusterDefinition())
 	if err != nil {
@@ -82,21 +88,63 @@ func (impl Implementation) reconcileJob(
 		return nil, err
 	}
 
-	if job.Labels["cnpg.io/jobRole"] != "initdb" {
-		// No, this is not for me
+	// Check if this is an initdb job
+	// CNPG 1.25+ uses job names ending in "-initdb" with cnpg.io/cluster label
+	// Earlier versions used cnpg.io/jobRole=initdb label
+	isInitdbJob := false
+
+	// Check for old-style label (CNPG < 1.25)
+	if job.Labels["cnpg.io/jobRole"] == "initdb" {
+		isInitdbJob = true
+	}
+
+	// Check for new-style naming (CNPG 1.25+)
+	if _, hasCnpgLabel := job.Labels["cnpg.io/cluster"]; hasCnpgLabel {
+		if strings.HasSuffix(job.Name, "-initdb") {
+			isInitdbJob = true
+		}
+	}
+
+	if !isInitdbJob {
+		logger.Debug("job is not an initdb job, skipping",
+			"job", job.Name,
+			"labels", job.Labels)
 		return &lifecycle.OperatorLifecycleResponse{}, nil
 	}
 
-	// Definitely not so elegant, but this container has no side effects
+	// Check if the cluster has the skip-initdb annotation
+	skipInitdb := false
+	if cluster.Annotations != nil {
+		if val, ok := cluster.Annotations[SkipInitdbAnnotation]; ok {
+			skipInitdb = val == "true"
+		}
+	}
+
+	if !skipInitdb {
+		logger.Info("initdb job detected but skip-initdb annotation not set, allowing normal initdb",
+			"job", job.Name,
+			"cluster", cluster.Name,
+			"annotation", SkipInitdbAnnotation)
+		return &lifecycle.OperatorLifecycleResponse{}, nil
+	}
+
+	logger.Info("skip-initdb annotation set, replacing initdb job with no-op",
+		"job", job.Name,
+		"namespace", job.Namespace,
+		"cluster", cluster.Name)
+
+	// Replace the job container with a no-op
+	// This causes CNPG to think initdb succeeded, allowing PostgreSQL
+	// to start with existing data
 	mutatedJob := job.DeepCopy()
 	mutatedJob.Spec.Template.Spec.Containers = []corev1.Container{
 		{
-			Name:  "skip",
+			Name:  "skip-initdb",
 			Image: cluster.Status.Image,
 			Command: []string{
-				"bash",
+				"/bin/bash",
 				"-c",
-				"sleep 1",
+				"echo '=== CNPG Skip-Initdb Plugin ===' && echo 'Skipping initdb - existing data will be reused' && echo '================================' && sleep 1",
 			},
 		},
 	}
@@ -106,7 +154,9 @@ func (impl Implementation) reconcileJob(
 		return nil, err
 	}
 
-	logger.Debug("generated patch", "content", string(patch))
+	logger.Info("generated patch for skip-initdb job",
+		"job", job.Name,
+		"patch", string(patch))
 
 	return &lifecycle.OperatorLifecycleResponse{
 		JsonPatch: patch,
